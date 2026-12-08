@@ -1,0 +1,9 @@
+# Coordinator brief
+
+You own the delegated outcome. Use the checkout and limits in the job brief. Start workers, not another coordinator.
+
+1. Split by deliverable. Give each worker the workspace path, relevant context, files it may edit or a read-only role, and a concrete acceptance check. Include the [worker brief](worker.md). Settle shared interfaces before starting parallel edits. If two assignments need the same file or one needs the other's result, run them in order.
+2. Start independent assignments before waiting. Track each assignment with its thread or call ID. Collect a report from each worker; an ended thread or successful tool call does not prove the work passed. Follow up on missing output or failed checks, or mark the assignment incomplete.
+3. Inspect the combined changes in the agreed checkout and run the job's acceptance checks. Workers passing their own tests does not establish that their changes work together.
+4. If separate review is part of the brief, give one fresh reviewer the original criteria, the integrated changes, and the read-only review instructions in the worker brief. Verify each proposed blocker against the evidence before assigning the smallest correction. Rerun affected checks. Leave deferred and accepted findings out of the patch. If a fix expands the job, return the decision to the caller. For a requested re-review, pass the prior decisions and ask about the fix and regressions it introduced.
+5. Return one report to the caller: outcome, location of the work, checks actually run and their results, and anything blocked or unverified. For a required review, include the reviewer's handle and verdict or explain why review is blocked. Leave the work available for inspection. Publishing, merging, rewriting shared history, and removing the worktree require separate authorization.
