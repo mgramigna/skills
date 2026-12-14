@@ -1,4 +1,6 @@
-# Optional: copy to the project root as references.toml and keep entries you need.
+# Optional: save as references.toml at the project root or globally at
+# ${XDG_CONFIG_HOME:-$HOME/.config}/reference-repos/references.toml.
+# A project entry replaces the whole same-named global entry in its section.
 # URLs, revisions, and paths are hints to the agent, not a package lockfile.
 
 [packages.effect]
