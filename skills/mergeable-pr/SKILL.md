@@ -24,9 +24,11 @@ merge it.
    or running the app for UI/runtime work).
 3. **Open the PR:**  Use the `/pr` skill and follow the guidance. Include
    screenshots where appropriate
-4. **Babysit to ready:** Monitor CI periodically until it goes green.
+4. **Babysit to ready:** Use the `babysit-pr` skill. You may retry flakes and
+   fix, verify, and push regressions caused by this task. Pause for the user's
+   decision on review feedback. Keep the merge guardrails above on every push.
 5. **Stop at the gate:** Confirm on live GitHub that the PR is open, up to date
-   with the base branch, mergeable, required checks are green. Stop watching and hand off.
+   with its base, mergeable, and green on required checks. Stop watching and hand off.
 
 
 ## Handoff and blockers

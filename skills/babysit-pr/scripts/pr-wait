@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Watch one GitHub PR. Poll silently, print one JSON result, then exit."""
+
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+
+POLL_SECONDS = 60
+NO_CHECKS_SECONDS = 15 * 60
+RETRY_GRACE_SECONDS = 5 * 60
+LIMIT = 10
+
+# Request IDs and links, not inline comment bodies or logs. A submitted review
+# can be an empty wrapper around inline comments, so check its body separately.
+COMMENT = 'id url viewerDidAuthor author { __typename login }'
+FIELDS = {
+    'comments': COMMENT,
+    'reviews': COMMENT + ' state body',
+    'reviewThreads': '''isResolved comments(last: 100) {
+        nodes { state %s }
+    }''' % COMMENT,
+    'contexts': '''
+        ... on CheckRun {
+            id name databaseId status conclusion detailsUrl
+            checkSuite { workflowRun { databaseId runAttempt } }
+        }
+        ... on StatusContext { id context state targetUrl }
+    ''',
+}
+
+
+def fetch(repo, number, cursors):
+    fields = []
+    for name, cursor in cursors.items():
+        field = f'''{name}(first: 100, after: {json.dumps(cursor)}) {{
+            pageInfo {{ hasNextPage endCursor }} nodes {{ {FIELDS[name]} }}
+        }}'''
+        if name == 'contexts':
+            field = 'statusCheckRollup { commit { oid } ' + field + ' }'
+        fields.append(field)
+    query = '''query($owner:String!, $name:String!, $number:Int!) {
+        repository(owner:$owner, name:$name) {
+            pullRequest(number:$number) { state headRefOid mergeable %s }
+        }
+    }''' % ' '.join(fields)
+    owner, name = repo.split('/')
+    result = subprocess.run([
+        'gh', 'api', '--hostname', 'github.com', 'graphql', '-f', 'query=' + query,
+        '-f', 'owner=' + owner, '-f', 'name=' + name, '-F', 'number=' + number,
+    ], capture_output=True, text=True, timeout=45)
+    if result.returncode:
+        raise RuntimeError(result.stderr.strip()[:300] or 'gh api failed')
+    response = json.loads(result.stdout)
+    if response.get('errors'):
+        raise RuntimeError(response['errors'][0]['message'])
+    return response['data']['repository']['pullRequest']
+
+
+def snapshot(repo, number):
+    items = {name: [] for name in FIELDS}
+    cursors = dict.fromkeys(FIELDS)
+    head = None
+    while cursors:
+        pr = fetch(repo, number, cursors)
+        if not pr:
+            raise RuntimeError('PR not found')
+        if head and head != pr['headRefOid']:
+            raise RuntimeError('Head changed during pagination')
+        head = pr['headRefOid']
+        if pr['state'] != 'OPEN':
+            break
+        requested = cursors
+        cursors = {}
+        for name in requested:
+            if name == 'contexts':
+                rollup = pr['statusCheckRollup']
+                if not rollup:
+                    continue
+                if rollup['commit']['oid'] != head:
+                    raise RuntimeError('Checks belong to a different head')
+                page = rollup[name]
+            else:
+                page = pr[name]
+            items[name].extend(page['nodes'])
+            if page['pageInfo']['hasNextPage']:
+                cursors[name] = page['pageInfo']['endCursor']
+    return dict(items, head=head, state=pr['state'], mergeable=pr['mergeable'])
+
+
+def feedback(pr):
+    for comment in pr['comments']:
+        author = comment['author'] or {}
+        if author.get('__typename') == 'Bot' and author['login'] in {
+            'github-actions', 'vercel', 'netlify', 'railway', 'cloudflare',
+        }:
+            continue
+        yield comment
+    for review in pr['reviews']:
+        if review['state'] not in ('PENDING', 'DISMISSED') and (
+            review['state'] == 'CHANGES_REQUESTED' or review['body'].strip()
+        ):
+            yield review
+    for thread in pr['reviewThreads']:
+        if not thread['isResolved']:
+            yield from (c for c in thread['comments']['nodes'] if c['state'] != 'PENDING')
+
+
+def summarize(items):
+    return {'count': len(items), 'items': items[:LIMIT]}
+
+
+def evaluate(pr, state, args, now):
+    head = pr['head']
+    if pr['state'] != 'OPEN':
+        return dict(head=head, stopped=pr['state'].lower())
+
+    expected = args.head or state.get('head')
+    if expected and expected != head:
+        # Keep the old baseline until the caller accepts the new head.
+        return dict(head=head, stopped='head_changed', expected=expected)
+    if state.get('head') != head:
+        state.update(head=head, since=now, green=None, retried={})
+
+    result = {}
+    # Review IDs survive pushes, including feedback sent during a CI fix.
+    seen = set(state.get('seen', []))
+    new = []
+    for item in feedback(pr):
+        if not item['viewerDidAuthor'] and item['id'] not in seen:
+            new.append(item['url'])
+            # Leave overflow unread so --once can drain the next batch.
+            if len(new) <= LIMIT:
+                seen.add(item['id'])
+    state['seen'] = sorted(seen)
+    if new:
+        result['feedback'] = summarize(new)
+    if pr['mergeable'] == 'CONFLICTING':
+        result['conflict'] = True
+
+    failed = []
+    pending = False
+    checks = pr['contexts']
+    for check in checks:
+        if 'context' in check:
+            status = check['state']
+            info = {'name': check['context'], 'url': check['targetUrl']}
+        else:
+            status = check['conclusion'] if check['status'] == 'COMPLETED' else check['status']
+            info = {'name': check['name'], 'url': check['detailsUrl']}
+            run = (check['checkSuite'] or {}).get('workflowRun')
+            if run:
+                info.update(job=check['databaseId'], run=run['databaseId'], attempt=run['runAttempt'])
+        if status in ('SUCCESS', 'SKIPPED', 'NEUTRAL'):
+            continue
+        if status in ('PENDING', 'EXPECTED', 'REQUESTED', 'QUEUED', 'IN_PROGRESS'):
+            pending = True
+            continue
+        # GitHub may still show the original failed job just after a rerun.
+        job = str(info.get('job'))
+        if job in args.retried:
+            state['retried'].setdefault(job, now)
+        if job in state['retried'] and now - state['retried'][job] < RETRY_GRACE_SECONDS:
+            pending = True
+            continue
+        failed.append(dict(info, status=status, retryRequested=job in state['retried']))
+    if failed:
+        result['failed'] = summarize(failed)
+
+    if checks:
+        state['since'] = now
+    elif now - state['since'] >= NO_CHECKS_SECONDS:
+        result['stopped'] = 'no_checks'
+    # Give late-registering jobs a second poll. Never infer readiness from CI.
+    green = sorted(c['id'] for c in checks) if checks and not pending and not failed else None
+    if state['green'] != green:
+        state.update(green=green, greenSince=now)
+    if green and now - state['greenSince'] >= POLL_SECONDS and not args.follow:
+        result['checks_passed'] = len(checks)
+    return dict(head=head, **result) if result else None
+
+
+def watch(repo, number, args, path):
+    state = json.loads(path.read_text()) if path.exists() else {}
+    deadline = time.monotonic() + args.timeout if args.timeout else None
+    failures = 0
+    while True:
+        try:
+            pr = snapshot(repo, number)
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            failures += 1
+            out_of_time = deadline and time.monotonic() + POLL_SECONDS >= deadline
+            if failures >= 4 or args.once or out_of_time or not re.search(
+                r'HTTP (5\d\d|429)|rate limit|timed? ?out|connection|EOF|temporary|TLS handshake',
+                str(error), re.I,
+            ):
+                raise RuntimeError(str(error)[:300]) from error
+        else:
+            failures = 0
+            event = evaluate(pr, state, args, time.time())
+            tmp = path.with_suffix('.tmp')
+            tmp.write_text(json.dumps(state))
+            tmp.replace(path)
+            if event:
+                return event
+            if args.once:
+                return {'head': pr['head'], 'waiting': True}
+        delay = POLL_SECONDS
+        if deadline:
+            delay = min(delay, deadline - time.monotonic())
+            if delay <= 0:
+                return {'waiting': True}
+        time.sleep(delay)
+        if deadline and time.monotonic() >= deadline:
+            return {'waiting': True}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('url', help='https://github.com/OWNER/REPO/pull/NUMBER')
+    parser.add_argument('--head', help='expected full head SHA, e.g. after your push')
+    parser.add_argument('--retried', action='append', default=[], help='Actions job ID just rerun')
+    parser.add_argument('--follow', action='store_true', help='keep waiting after green CI')
+    parser.add_argument('--once', action='store_true', help='inspect one snapshot without sleeping')
+    parser.add_argument('--timeout', type=int, help='polling budget in seconds, excluding the final API call')
+    args = parser.parse_args()
+    match = re.fullmatch(r'https://github\.com/([\w.-]+/[\w.-]+)/pull/([1-9]\d*)/?', args.url)
+    if not match:
+        parser.error('expected a GitHub PR URL')
+    if args.timeout is not None and args.timeout < 1:
+        parser.error('--timeout must be positive')
+    repo, number = match.groups()
+    directory = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'babysit-pr'
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = directory / f"{repo.lower().replace('/', '+')}+{number}.json"
+    with path.with_suffix('.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            parser.error('another watcher is already running for this PR')
+        print(json.dumps(watch(repo, number, args, path), separators=(',', ':')))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, RuntimeError, ValueError) as error:
+        sys.exit(f'pr-wait: {error}')
+    except KeyboardInterrupt:
+        sys.exit(130)
