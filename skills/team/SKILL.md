@@ -19,9 +19,11 @@ For a team, resolve these choices once per job. The user's instructions for this
 
 ## Launch and return
 
-When the user asks to launch a team or requests a coordinator, start one coordinator in a separate top-level agent session, even for smoke tests. The launcher must start it in the chosen checkout, return control to this conversation immediately, and give you a link or ID you can use to retrieve its report. The coordinator must be able to start its own workers.
+A request to launch a team (including `/team` with a launch request) or start a coordinator is an explicit request for a **new top-level agent thread or session**. The user does not need to say "open a new thread" separately. Start exactly one coordinator there, even for smoke tests. Setup, planning, and status requests still do not authorize a launch.
 
-Use the launcher the user requested. Otherwise, prefer a native tool that opens a new agent thread or session and meets those requirements. If none qualifies, check whether this terminal is managed by a session manager. Use its documented launcher to open a new tab with a full agent session without taking focus. Check tool descriptions, installed skills, or CLI help for the exact commands. If the requested launcher is unavailable or no launcher qualifies, explain what's missing and ask before changing the launch plan.
+Use the requested launcher if it qualifies. Otherwise, prefer a native top-level thread (e.g. in T3 Code) or open a full agent session in a new Rex tab (or equivalent) without taking focus. Child tasks such as T3 Code's `delegate_task` are for workers, not the coordinator.
+
+The launcher must use the chosen checkout, return control immediately, provide a report link or ID, and let the coordinator start workers. If the requested launcher can't do this or no qualifying launcher is available, explain the blocker and ask before changing the plan.
 
 Give the coordinator the [coordinator instructions](references/coordinator.md), the worker brief, and the resolved job brief. Include the user's authorization and limits. Pass the instructions inline if the coordinator cannot read these files. The coordinator starts the workers, collects their results, and returns the final report.
 
